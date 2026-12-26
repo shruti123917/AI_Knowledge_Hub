@@ -1,0 +1,37 @@
+# Environment files and secrets (never copy into image)
+.env
+.env.*
+*.pem
+*.key
+*.crt
+
+# Python artifacts and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local uploads, caches, and logs
+uploads/
+.cache/
+*.log
+
+# Tests and docs not needed in runtime image
+tests/
+*.md
+
+# Git & IDE
+.git/
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,22 @@
+# Environment files and secrets (public VITE_* values are passed via build args)
+.env
+.env.*
+*.pem
+*.key
+
+# Dependencies and build outputs
+node_modules/
+dist/
+.vite/
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Misc
+*.log
+.git/
+.gitignore
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
