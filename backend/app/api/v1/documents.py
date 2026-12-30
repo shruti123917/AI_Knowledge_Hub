@@ -21,7 +21,8 @@ from app.schemas.intelligence import (
     SummarizeSingleRequest,
     SummaryResponse,
 )
-from app.services import comparison_service, document_service, ingestion_service, summarization_service
+from app.services import comparison_service, document_service, ingestion_service, quota_service, summarization_service
+from app.services.llm_service import LLMServiceError
 from app.utils.auth import AuthenticatedUser, get_current_user
 from app.utils.rate_limit import limit_llm_requests, limit_upload_requests
 
@@ -82,13 +83,18 @@ def summarize_multiple_documents(
     settings: Settings = Depends(get_settings),
 ) -> SummaryResponse:
     """Generate and persist a structured summary across one or more documents."""
-    return summarization_service.summarize_documents(
-        db=db,
-        user=current_user,
-        document_ids=payload.document_ids,
-        summary_type=payload.summary_type,
-        settings=settings,
-    )
+    quota_service.consume_user_quota(db, current_user, "summary", settings)
+    try:
+        return summarization_service.summarize_documents(
+            db=db,
+            user=current_user,
+            document_ids=payload.document_ids,
+            summary_type=payload.summary_type,
+            settings=settings,
+        )
+    except LLMServiceError:
+        quota_service.refund_user_quota(db, current_user, "summary", settings)
+        raise
 
 
 @router.get("/summaries", response_model=list[SummaryResponse], summary="List saved summaries")
@@ -129,13 +135,18 @@ def compare_documents(
     settings: Settings = Depends(get_settings),
 ) -> ComparisonResponse:
     """Compare two user-owned documents and persist the structured comparison report."""
-    return comparison_service.compare_documents(
-        db=db,
-        user=current_user,
-        document_ids=payload.document_ids,
-        settings=settings,
-        focus=payload.focus,
-    )
+    quota_service.consume_user_quota(db, current_user, "compare", settings)
+    try:
+        return comparison_service.compare_documents(
+            db=db,
+            user=current_user,
+            document_ids=payload.document_ids,
+            settings=settings,
+            focus=payload.focus,
+        )
+    except LLMServiceError:
+        quota_service.refund_user_quota(db, current_user, "compare", settings)
+        raise
 
 
 @router.get("/comparisons", response_model=list[ComparisonResponse], summary="List saved comparisons")
@@ -177,13 +188,18 @@ def summarize_single_document(
     settings: Settings = Depends(get_settings),
 ) -> SummaryResponse:
     """Generate and persist a structured summary for a single user-owned document."""
-    return summarization_service.summarize_documents(
-        db=db,
-        user=current_user,
-        document_ids=[document_id],
-        summary_type=payload.summary_type,
-        settings=settings,
-    )
+    quota_service.consume_user_quota(db, current_user, "summary", settings)
+    try:
+        return summarization_service.summarize_documents(
+            db=db,
+            user=current_user,
+            document_ids=[document_id],
+            summary_type=payload.summary_type,
+            settings=settings,
+        )
+    except LLMServiceError:
+        quota_service.refund_user_quota(db, current_user, "summary", settings)
+        raise
 
 
 @router.post(

@@ -19,7 +19,8 @@ from app.schemas.agent import (
     AgentStatusResponse,
 )
 from app.schemas.document import DeleteResponse
-from app.services import agent_service
+from app.services import agent_service, quota_service
+from app.services.llm_service import LLMServiceError
 from app.utils.auth import AuthenticatedUser, get_current_user
 from app.utils.rate_limit import limit_agent_requests
 
@@ -32,6 +33,7 @@ async def _stream_with_disconnect_cancel(
     request: Request,
     sync_iterator_factory,
     cancel_event: threading.Event,
+    on_finish=None,
 ):
     """Run a sync SSE generator in a worker thread and set `cancel_event` immediately on client disconnect."""
     out_queue: queue.Queue = queue.Queue()
@@ -45,6 +47,8 @@ async def _stream_with_disconnect_cancel(
         except Exception as exc:
             out_queue.put(exc)
         finally:
+            if on_finish is not None:
+                on_finish()
             out_queue.put(_STREAM_SENTINEL)
 
     worker = threading.Thread(target=_producer, daemon=True)
@@ -84,12 +88,18 @@ def start_research(
     settings: Settings = Depends(get_settings),
 ) -> AgentSessionResponse:
     """Execute a new multi-step research session and persist results + citations."""
-    return agent_service.start_research_session(
-        db=db,
-        user=current_user,
-        payload=payload,
-        settings=settings,
-    )
+    quota_service.consume_user_quota(db, current_user, "agent", settings)
+    try:
+        with quota_service.agent_execution_slot(current_user.id, settings):
+            return agent_service.start_research_session(
+                db=db,
+                user=current_user,
+                payload=payload,
+                settings=settings,
+            )
+    except LLMServiceError:
+        quota_service.refund_user_quota(db, current_user, "agent", settings)
+        raise
 
 
 @router.post(
@@ -105,6 +115,13 @@ async def stream_research(
     settings: Settings = Depends(get_settings),
 ) -> StreamingResponse:
     """Execute research workflow and stream live node updates over Server-Sent Events with disconnect cancel."""
+    quota_service.acquire_agent_slot(current_user.id, settings)
+    try:
+        quota_service.consume_user_quota(db, current_user, "agent", settings)
+    except Exception:
+        quota_service.release_agent_slot(current_user.id)
+        raise
+
     cancel_event = threading.Event()
     iterator = _stream_with_disconnect_cancel(
         request=request,
@@ -116,6 +133,7 @@ async def stream_research(
             cancel_event=cancel_event,
         ),
         cancel_event=cancel_event,
+        on_finish=lambda: quota_service.release_agent_slot(current_user.id),
     )
     return StreamingResponse(
         iterator,
@@ -169,13 +187,19 @@ def continue_session(
     settings: Settings = Depends(get_settings),
 ) -> AgentSessionResponse:
     """Run a follow-up research query inside an existing user-owned session."""
-    return agent_service.continue_research_session(
-        db=db,
-        user=current_user,
-        session_id=session_id,
-        payload=payload,
-        settings=settings,
-    )
+    quota_service.consume_user_quota(db, current_user, "agent", settings)
+    try:
+        with quota_service.agent_execution_slot(current_user.id, settings):
+            return agent_service.continue_research_session(
+                db=db,
+                user=current_user,
+                session_id=session_id,
+                payload=payload,
+                settings=settings,
+            )
+    except LLMServiceError:
+        quota_service.refund_user_quota(db, current_user, "agent", settings)
+        raise
 
 
 @router.post(
@@ -192,6 +216,13 @@ async def stream_continue_session(
     settings: Settings = Depends(get_settings),
 ) -> StreamingResponse:
     """Continue an existing research session while streaming live LangGraph node updates with disconnect cancel."""
+    quota_service.acquire_agent_slot(current_user.id, settings)
+    try:
+        quota_service.consume_user_quota(db, current_user, "agent", settings)
+    except Exception:
+        quota_service.release_agent_slot(current_user.id)
+        raise
+
     req = AgentResearchRequest(
         query=payload.query,
         scope_type="all",
@@ -212,6 +243,7 @@ async def stream_continue_session(
             cancel_event=cancel_event,
         ),
         cancel_event=cancel_event,
+        on_finish=lambda: quota_service.release_agent_slot(current_user.id),
     )
     return StreamingResponse(
         iterator,

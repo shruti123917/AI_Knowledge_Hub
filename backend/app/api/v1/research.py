@@ -9,7 +9,8 @@ from app.config import Settings, get_settings
 from app.database.session import get_db
 from app.schemas.document import DeleteResponse
 from app.schemas.intelligence import ResearchAnalyzeRequest, ResearchReportResponse
-from app.services import research_service
+from app.services import quota_service, research_service
+from app.services.llm_service import LLMServiceError
 from app.utils.auth import AuthenticatedUser, get_current_user
 from app.utils.rate_limit import limit_llm_requests
 
@@ -30,13 +31,18 @@ def analyze_documents(
     settings: Settings = Depends(get_settings),
 ) -> ResearchReportResponse:
     """Analyze one or more user-owned documents and persist a grounded research report."""
-    return research_service.analyze_documents(
-        db=db,
-        user=current_user,
-        document_ids=payload.document_ids,
-        settings=settings,
-        focus=payload.focus,
-    )
+    quota_service.consume_user_quota(db, current_user, "research", settings)
+    try:
+        return research_service.analyze_documents(
+            db=db,
+            user=current_user,
+            document_ids=payload.document_ids,
+            settings=settings,
+            focus=payload.focus,
+        )
+    except LLMServiceError:
+        quota_service.refund_user_quota(db, current_user, "research", settings)
+        raise
 
 
 @router.get(

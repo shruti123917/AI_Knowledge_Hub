@@ -25,6 +25,8 @@ class IntegrationStatus(BaseModel):
     database_status: str = "Not configured"
     llm_provider: str = "groq"
     llm_fallback_provider: str | None = "openrouter"
+    llm_fallback_providers: list[str] = Field(default_factory=list)
+    llm_provider_chain: list[str] = Field(default_factory=list)
     llm_configured: bool = False
     llm_model: str = ""
     llm_primary_status: str = "unconfigured"
@@ -32,8 +34,13 @@ class IntegrationStatus(BaseModel):
     llm_cooldown_active: bool = False
     groq_configured: bool = False
     groq_model: str = ""
+    gemini_configured: bool = False
+    gemini_model: str = ""
     openrouter_configured: bool
     openrouter_model: str
+    ollama_configured: bool = False
+    ollama_model: str = ""
+    user_quota_enabled: bool = True
     embedding_model: str
     embedding_dimension: int
     embedding_model_loaded: bool = False
@@ -68,3 +75,25 @@ class ErrorResponse(BaseModel):
     detail: str
     code: str
     path: str | None = None
+
+
+class FeatureQuotaStatus(BaseModel):
+    """Daily usage and remaining allowance for a single AI feature."""
+
+    feature: str
+    label: str
+    used: int
+    limit: int
+    remaining: int | None = None
+    unlimited: bool = False
+
+
+class UserQuotaStatusResponse(BaseModel):
+    """Authenticated user's daily quota summary across AI features."""
+
+    enabled: bool
+    date: str
+    resets_at: str
+    active_agent_runs: int = 0
+    max_concurrent_agent_runs: int = 1
+    features: list[FeatureQuotaStatus] = Field(default_factory=list)

@@ -1,11 +1,12 @@
 """SQLAlchemy ORM models aligned with the Supabase PostgreSQL + pgvector schema."""
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import json
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Date,
     DateTime,
     FetchedValue,
     ForeignKey,
@@ -13,6 +14,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
     cast,
     func,
@@ -246,5 +248,27 @@ class StudyMaterial(Base):
         DateTime(timezone=True),
         nullable=False,
         default=_utc_now,
+        server_default=func.now(),
+    )
+
+
+class UserDailyUsage(Base):
+    """Per-user daily AI feature consumption counter for free-tier quota enforcement."""
+
+    __tablename__ = "user_daily_usage"
+    __table_args__ = (
+        UniqueConstraint("user_id", "usage_date", "feature", name="uq_user_daily_usage_user_date_feature"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+    usage_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    feature: Mapped[str] = mapped_column(String(50), nullable=False)
+    count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+        onupdate=_utc_now,
         server_default=func.now(),
     )

@@ -16,7 +16,8 @@ from app.schemas.chat import (
     ChatSessionResponse,
 )
 from app.schemas.document import DeleteResponse
-from app.services import rag_service
+from app.services import quota_service, rag_service
+from app.services.llm_service import LLMServiceError
 from app.utils.auth import AuthenticatedUser, get_current_user
 from app.utils.rate_limit import limit_llm_requests
 
@@ -31,13 +32,18 @@ def ask_question(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> ChatAskResponse:
-    """Retrieve relevant chunks, generate a grounded answer via OpenRouter, and persist history."""
-    return rag_service.ask_question(
-        db=db,
-        user=current_user,
-        payload=payload,
-        settings=settings,
-    )
+    """Retrieve relevant chunks, generate a grounded answer, and persist history."""
+    quota_service.consume_user_quota(db, current_user, "chat", settings)
+    try:
+        return rag_service.ask_question(
+            db=db,
+            user=current_user,
+            payload=payload,
+            settings=settings,
+        )
+    except LLMServiceError:
+        quota_service.refund_user_quota(db, current_user, "chat", settings)
+        raise
 
 
 @router.get("/sessions", response_model=ChatSessionListResponse, summary="List chat sessions")

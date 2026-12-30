@@ -15,7 +15,8 @@ from app.schemas.intelligence import (
     StudyGradeResponse,
     StudyMaterialResponse,
 )
-from app.services import study_service
+from app.services import quota_service, study_service
+from app.services.llm_service import LLMServiceError
 from app.utils.auth import AuthenticatedUser, get_current_user
 from app.utils.rate_limit import limit_llm_requests
 
@@ -36,12 +37,17 @@ def generate_study_material(
     settings: Settings = Depends(get_settings),
 ) -> StudyMaterialResponse:
     """Generate and persist grounded MCQs, flashcards, important questions, or a practice quiz."""
-    return study_service.generate_study_material(
-        db=db,
-        user=current_user,
-        payload=payload,
-        settings=settings,
-    )
+    quota_service.consume_user_quota(db, current_user, "study", settings)
+    try:
+        return study_service.generate_study_material(
+            db=db,
+            user=current_user,
+            payload=payload,
+            settings=settings,
+        )
+    except LLMServiceError:
+        quota_service.refund_user_quota(db, current_user, "study", settings)
+        raise
 
 
 @router.post("/grade", response_model=StudyGradeResponse, summary="Grade a practice quiz")

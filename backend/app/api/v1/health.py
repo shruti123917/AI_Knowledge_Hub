@@ -3,16 +3,19 @@
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
-from app.database.session import check_database_connection
+from app.database.session import check_database_connection, get_db
 from app.schemas.common import (
     HealthResponse,
     IntegrationStatus,
     ModuleStatus,
     SystemStatusResponse,
+    UserQuotaStatusResponse,
 )
-from app.services import embedding_service, llm_service
+from app.services import embedding_service, llm_service, quota_service
+from app.utils.auth import AuthenticatedUser, get_current_user
 
 router = APIRouter()
 
@@ -80,6 +83,8 @@ def system_status(settings: Settings = Depends(get_settings)) -> SystemStatusRes
             database_status=db_status,
             llm_provider=primary_provider,
             llm_fallback_provider=fallback_provider,
+            llm_fallback_providers=settings.active_llm_fallback_providers,
+            llm_provider_chain=settings.active_llm_provider_chain,
             llm_configured=settings.is_llm_configured,
             llm_model=settings.active_llm_model,
             llm_primary_status=primary_status,
@@ -87,11 +92,30 @@ def system_status(settings: Settings = Depends(get_settings)) -> SystemStatusRes
             llm_cooldown_active=bool(primary_cooldown),
             groq_configured=settings.is_groq_configured,
             groq_model=settings.GROQ_MODEL.strip(),
+            gemini_configured=settings.is_gemini_configured,
+            gemini_model=settings.GEMINI_MODEL.strip() if settings.is_gemini_configured else settings.GEMINI_MODEL,
             openrouter_configured=settings.is_openrouter_configured,
             openrouter_model=settings.OPENROUTER_MODEL,
+            ollama_configured=settings.is_ollama_configured,
+            ollama_model=settings.OLLAMA_MODEL.strip(),
+            user_quota_enabled=settings.USER_QUOTA_ENABLED,
             embedding_model=settings.EMBEDDING_MODEL,
             embedding_dimension=settings.EMBEDDING_DIMENSION,
             embedding_model_loaded=embedding_service.is_embedding_model_loaded(settings),
         ),
         modules=MODULE_ROADMAP,
     )
+
+
+@router.get(
+    "/system/quota",
+    response_model=UserQuotaStatusResponse,
+    summary="Get authenticated user's daily AI quota status",
+)
+def user_quota_status(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> UserQuotaStatusResponse:
+    """Return today's per-feature usage and remaining daily limits for the signed-in user."""
+    return quota_service.get_user_quota_status(db=db, user=current_user, settings=settings)

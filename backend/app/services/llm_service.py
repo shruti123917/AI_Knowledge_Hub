@@ -23,6 +23,9 @@ _THINK_BLOCK_RE = re.compile(r"^\s*<think>.*?</think>\s*", re.IGNORECASE | re.DO
 _BEARER_SECRET_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE)
 
 _OPENROUTER_DEFAULT_MODEL = "meta-llama/llama-3.1-8b-instruct"
+_GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
+_GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+_OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1"
 _OPENROUTER_REASONING_TAGS = ("nemotron", "deepseek-r1", "qwq", "thinking")
 _MODEL_UNAVAILABLE_MARKERS = (
     "model_not_found",
@@ -46,13 +49,13 @@ _DAILY_QUOTA_MARKERS = (
 
 _MAX_RETRY_DELAY_SECONDS = 4.0
 _MIN_RETRY_DELAY_SECONDS = 0.25
-_COOLDOWN_ERROR_CODES = frozenset({"model_unavailable", "auth_error"})
+_COOLDOWN_ERROR_CODES = frozenset({"model_unavailable", "auth_error", "service_unavailable"})
 
 _REQUEST_ID_CTX: ContextVar[str] = ContextVar("llm_request_id", default="-")
 _MODULE_CTX: ContextVar[str] = ContextVar("llm_module", default="llm")
 
 _HTTP_CLIENT_LOCK = Lock()
-_HTTP_CLIENTS: dict[tuple[str, float], httpx.Client] = {}
+_HTTP_CLIENTS: dict[tuple[str, float, float], httpx.Client] = {}
 
 _COOLDOWN_LOCK = Lock()
 _PROVIDER_COOLDOWNS: dict[tuple[str, str], tuple[float, str]] = {}
@@ -92,14 +95,21 @@ def reset_request_context(tokens: tuple[Token, Token]) -> None:
     _MODULE_CTX.reset(mod_token)
 
 
-def _get_pooled_http_client(base_url: str, timeout_seconds: float) -> httpx.Client:
-    """Return a shared keep-alive httpx.Client for `(base_url, timeout)`."""
-    key = (base_url.rstrip("/"), round(float(timeout_seconds), 1))
+def _get_pooled_http_client(
+    base_url: str,
+    timeout_seconds: float,
+    connect_timeout_seconds: float = 10.0,
+) -> httpx.Client:
+    """Return a shared keep-alive httpx.Client for `(base_url, timeout, connect_timeout)`."""
+    read_timeout = round(float(timeout_seconds), 1)
+    connect_timeout = round(min(float(connect_timeout_seconds), read_timeout), 1)
+    key = (base_url.rstrip("/"), read_timeout, connect_timeout)
     with _HTTP_CLIENT_LOCK:
         client = _HTTP_CLIENTS.get(key)
         if client is None or client.is_closed:
+            timeout = httpx.Timeout(read_timeout, connect=connect_timeout)
             client = httpx.Client(
-                timeout=timeout_seconds,
+                timeout=timeout,
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=30.0),
             )
             _HTTP_CLIENTS[key] = client
@@ -341,8 +351,21 @@ class BaseLLMProvider(ABC):
     def timeout_seconds(self) -> float:
         return self.settings.effective_llm_timeout
 
+    @property
+    def connect_timeout_seconds(self) -> float:
+        return min(10.0, self.timeout_seconds)
+
+    @property
+    def max_retries(self) -> int:
+        return max(0, int(self.settings.LLM_MAX_RETRIES))
+
     def _secrets(self) -> tuple[str, ...]:
-        items = [self.api_key, self.settings.GROQ_API_KEY, self.settings.OPENROUTER_API_KEY]
+        items = [
+            self.api_key,
+            self.settings.GROQ_API_KEY,
+            self.settings.GEMINI_API_KEY,
+            self.settings.OPENROUTER_API_KEY,
+        ]
         return tuple(s for s in items if s and s.strip())
 
     def is_configured(self) -> bool:
@@ -353,10 +376,10 @@ class BaseLLMProvider(ABC):
         """Raise LLMServiceError(503, fallback_eligible=True) if required settings are missing."""
 
     def build_headers(self) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self.api_key.strip()}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key.strip():
+            headers["Authorization"] = f"Bearer {self.api_key.strip()}"
+        return headers
 
     def build_payload(
         self,
@@ -403,7 +426,11 @@ class BaseLLMProvider(ABC):
     ) -> httpx.Response:
         if http_client is not None:
             return http_client.post(self.endpoint, headers=headers, json=body)
-        pooled = _get_pooled_http_client(self.base_url, self.timeout_seconds)
+        pooled = _get_pooled_http_client(
+            self.base_url,
+            self.timeout_seconds,
+            connect_timeout_seconds=self.connect_timeout_seconds,
+        )
         return pooled.post(self.endpoint, headers=headers, json=body)
 
     def _execute_request(
@@ -414,7 +441,7 @@ class BaseLLMProvider(ABC):
         http_client: httpx.Client | None,
     ) -> tuple[httpx.Response, int]:
         """Send one logical request with bounded retries, jitter, and pooled HTTP keep-alive."""
-        max_retries = max(0, int(self.settings.LLM_MAX_RETRIES))
+        max_retries = self.max_retries
         secrets = self._secrets()
         budget_retried = False
         current_body = body
@@ -442,6 +469,28 @@ class BaseLLMProvider(ABC):
                     provider=self.name,
                     error_code="timeout",
                     retryable=True,
+                    fallback_eligible=True,
+                ) from exc
+            except httpx.ConnectError as exc:
+                logger.warning(
+                    "llm_event=connect_error request_id=%s module=%s provider=%s model=%s attempt=%s/%s",
+                    _REQUEST_ID_CTX.get(),
+                    _MODULE_CTX.get(),
+                    self.name,
+                    self.model_name,
+                    attempt + 1,
+                    max_retries + 1,
+                )
+                if attempt < max_retries:
+                    delay = _compute_retry_delay(None, attempt)
+                    time.sleep(delay)
+                    continue
+                raise LLMServiceError(
+                    f"Unable to connect to the {self.display_name} AI service.",
+                    status_code=503,
+                    provider=self.name,
+                    error_code="service_unavailable",
+                    retryable=False,
                     fallback_eligible=True,
                 ) from exc
             except httpx.HTTPError as exc:
@@ -873,12 +922,208 @@ class OpenRouterProvider(BaseLLMProvider):
         )
 
 
+class GeminiProvider(BaseLLMProvider):
+    """Google Gemini OpenAI-compatible chat completions provider (free-tier friendly)."""
+
+    name = "gemini"
+    display_name = "Gemini"
+
+    @property
+    def api_key(self) -> str:
+        return self.settings.GEMINI_API_KEY.strip()
+
+    @property
+    def base_url(self) -> str:
+        return self.settings.GEMINI_BASE_URL.strip() or _GEMINI_DEFAULT_BASE_URL
+
+    @property
+    def model_name(self) -> str:
+        return self.settings.GEMINI_MODEL.strip() or _GEMINI_DEFAULT_MODEL
+
+    def validate_config(self) -> None:
+        if not self.api_key:
+            raise LLMServiceError(
+                "Gemini API key is not configured on the server.",
+                status_code=503,
+                provider=self.name,
+                error_code="missing_api_key",
+                retryable=False,
+                fallback_eligible=True,
+            )
+        if not self.model_name:
+            raise LLMServiceError(
+                "Gemini model is not configured on the server. Set GEMINI_MODEL to an active model.",
+                status_code=503,
+                provider=self.name,
+                error_code="missing_model",
+                retryable=False,
+                fallback_eligible=True,
+            )
+
+    def classify_http_error(self, resp: httpx.Response) -> LLMServiceError:
+        err_detail, err_code = _extract_error_info(resp, self._secrets())
+        status = resp.status_code
+
+        if status in (401, 403):
+            logger.warning("Gemini authentication rejected (HTTP %s).", status)
+            return LLMServiceError(
+                "Gemini API authentication failed. Verify GEMINI_API_KEY.",
+                status_code=502,
+                provider=self.name,
+                error_code="auth_error",
+                retryable=False,
+                fallback_eligible=True,
+            )
+        if status == 404 or (status == 400 and _is_model_unavailable(err_detail, err_code)):
+            logger.warning("Gemini model unavailable (HTTP %s, model=%s).", status, self.model_name)
+            return LLMServiceError(
+                f"Configured Gemini model '{self.model_name}' is unavailable. Verify GEMINI_MODEL.",
+                status_code=502,
+                provider=self.name,
+                error_code="model_unavailable",
+                retryable=False,
+                fallback_eligible=True,
+            )
+        if status == 429:
+            if _is_daily_quota_error(err_detail, err_code) or "quota" in err_detail.lower():
+                logger.warning("Gemini daily quota exhausted (HTTP 429, model=%s).", self.model_name)
+                return LLMServiceError(
+                    "Gemini quota limit reached. Falling back to the next configured provider.",
+                    status_code=429,
+                    provider=self.name,
+                    error_code="quota_exhausted",
+                    retryable=False,
+                    fallback_eligible=True,
+                )
+            logger.warning("Gemini rate limit reached (HTTP 429, model=%s).", self.model_name)
+            return LLMServiceError(
+                "Gemini rate limit reached. Please wait a moment and try again.",
+                status_code=429,
+                provider=self.name,
+                error_code="rate_limit",
+                retryable=True,
+                fallback_eligible=True,
+            )
+        if status >= 500:
+            logger.warning("Gemini upstream server error (HTTP %s).", status)
+            return LLMServiceError(
+                f"Gemini service returned an error (HTTP {status}).",
+                status_code=502 if status != 504 else 504,
+                provider=self.name,
+                error_code=f"http_{status}",
+                retryable=True,
+                fallback_eligible=True,
+            )
+        logger.warning("Gemini rejected request (HTTP %s).", status)
+        return LLMServiceError(
+            f"Gemini service returned an error (HTTP {status}).",
+            status_code=502,
+            provider=self.name,
+            error_code=err_code or f"http_{status}",
+            retryable=False,
+            fallback_eligible=False,
+        )
+
+
+class OllamaProvider(BaseLLMProvider):
+    """Local Ollama OpenAI-compatible provider (optional offline last-resort fallback)."""
+
+    name = "ollama"
+    display_name = "Ollama"
+
+    @property
+    def api_key(self) -> str:
+        return ""
+
+    @property
+    def base_url(self) -> str:
+        return self.settings.OLLAMA_BASE_URL.strip() or _OLLAMA_DEFAULT_BASE_URL
+
+    @property
+    def model_name(self) -> str:
+        return self.settings.OLLAMA_MODEL.strip()
+
+    @property
+    def timeout_seconds(self) -> float:
+        return float(self.settings.OLLAMA_TIMEOUT_SECONDS)
+
+    @property
+    def connect_timeout_seconds(self) -> float:
+        return float(self.settings.OLLAMA_CONNECT_TIMEOUT_SECONDS)
+
+    @property
+    def max_retries(self) -> int:
+        # Fail fast if local Ollama is stopped or overloaded instead of stalling requests.
+        return 0
+
+    def is_configured(self) -> bool:
+        return bool(self.base_url.strip() and self.model_name.strip())
+
+    def validate_config(self) -> None:
+        if not self.model_name:
+            raise LLMServiceError(
+                "Ollama model is not configured. Set OLLAMA_MODEL (e.g., qwen2.5:3b) to enable local fallback.",
+                status_code=503,
+                provider=self.name,
+                error_code="missing_model",
+                retryable=False,
+                fallback_eligible=True,
+            )
+
+    def build_payload(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float,
+        max_tokens: int,
+    ) -> dict[str, Any]:
+        payload = super().build_payload(messages=messages, temperature=temperature, max_tokens=max_tokens)
+        payload["options"] = {"num_ctx": int(self.settings.OLLAMA_NUM_CTX)}
+        return payload
+
+    def classify_http_error(self, resp: httpx.Response) -> LLMServiceError:
+        err_detail, err_code = _extract_error_info(resp, self._secrets())
+        status = resp.status_code
+        if status == 404 or (status == 400 and _is_model_unavailable(err_detail, err_code)):
+            logger.warning("Ollama model unavailable (HTTP %s, model=%s).", status, self.model_name)
+            return LLMServiceError(
+                f"Configured Ollama model '{self.model_name}' is not installed locally. Run 'ollama pull {self.model_name}'.",
+                status_code=502,
+                provider=self.name,
+                error_code="model_unavailable",
+                retryable=False,
+                fallback_eligible=True,
+            )
+        if status >= 500:
+            logger.warning("Ollama server error (HTTP %s).", status)
+            return LLMServiceError(
+                f"Ollama service returned an error (HTTP {status}).",
+                status_code=502 if status != 504 else 504,
+                provider=self.name,
+                error_code=f"http_{status}",
+                retryable=False,
+                fallback_eligible=True,
+            )
+        logger.warning("Ollama rejected request (HTTP %s).", status)
+        return LLMServiceError(
+            f"Ollama service returned an error (HTTP {status}).",
+            status_code=502,
+            provider=self.name,
+            error_code=err_code or f"http_{status}",
+            retryable=False,
+            fallback_eligible=False,
+        )
+
+
 def _create_provider(provider_name: str, settings: Settings) -> BaseLLMProvider:
     normalized = (provider_name or "").strip().lower()
     if normalized == "groq":
         return GroqProvider(settings)
+    if normalized == "gemini":
+        return GeminiProvider(settings)
     if normalized == "openrouter":
         return OpenRouterProvider(settings)
+    if normalized == "ollama":
+        return OllamaProvider(settings)
     raise LLMServiceError(
         f"Unsupported LLM provider '{normalized}'.",
         status_code=500,
@@ -887,7 +1132,7 @@ def _create_provider(provider_name: str, settings: Settings) -> BaseLLMProvider:
 
 
 def build_provider_chain(settings: Settings) -> list[BaseLLMProvider]:
-    """Build ordered, deduplicated provider chain (primary -> optional independent Groq fallback model -> fallback)."""
+    """Build ordered, deduplicated provider chain (primary -> optional Groq fallback model -> fallback list)."""
     chain: list[BaseLLMProvider] = []
     seen_targets: set[tuple[str, str]] = set()
 
@@ -904,13 +1149,25 @@ def build_provider_chain(settings: Settings) -> list[BaseLLMProvider]:
     if settings.active_llm_provider == "groq" and settings.GROQ_FALLBACK_MODEL.strip():
         _add(GroqProvider(settings, model_override=settings.GROQ_FALLBACK_MODEL.strip()))
 
-    fallback_name = settings.active_llm_fallback_provider
-    if fallback_name and fallback_name != settings.active_llm_provider:
+    for fallback_name in settings.active_llm_fallback_providers:
+        if fallback_name == settings.active_llm_provider:
+            continue
         _add(_create_provider(fallback_name, settings))
         if fallback_name == "groq" and settings.GROQ_FALLBACK_MODEL.strip():
             _add(GroqProvider(settings, model_override=settings.GROQ_FALLBACK_MODEL.strip()))
 
     return chain
+
+
+def _find_next_configured_provider(
+    provider_chain: list[BaseLLMProvider],
+    current_idx: int,
+) -> BaseLLMProvider | None:
+    """Return the next configured provider after `current_idx`, skipping unconfigured entries."""
+    for candidate in provider_chain[current_idx + 1 :]:
+        if candidate.is_configured():
+            return candidate
+    return None
 
 
 def get_active_model(settings: Settings) -> str:
@@ -966,10 +1223,20 @@ def generate_chat_completion(
     fallback_reason: str | None = None
 
     for idx, provider in enumerate(provider_chain):
-        has_fallback = idx + 1 < len(provider_chain)
-        next_provider = provider_chain[idx + 1] if has_fallback else None
+        next_provider = provider_chain[idx + 1] if idx + 1 < len(provider_chain) else None
+        next_configured = _find_next_configured_provider(provider_chain, idx)
 
-        if use_cooldown and has_fallback and next_provider is not None and next_provider.is_configured():
+        # Skip unconfigured non-primary providers so a missing optional key never blocks later fallbacks.
+        if idx > 0 and not provider.is_configured():
+            logger.info(
+                "llm_event=fallback_skip_unconfigured request_id=%s module=%s provider=%s",
+                _REQUEST_ID_CTX.get(),
+                _MODULE_CTX.get(),
+                provider.name,
+            )
+            continue
+
+        if use_cooldown and next_configured is not None:
             cooldown_reason = get_provider_cooldown_reason(provider.name, provider.model_name)
             if cooldown_reason is not None:
                 fallback_reason = f"cooldown:{cooldown_reason}"
@@ -979,7 +1246,7 @@ def generate_chat_completion(
                     _MODULE_CTX.get(),
                     provider.name,
                     provider.model_name,
-                    next_provider.name,
+                    next_configured.name,
                     cooldown_reason,
                 )
                 continue
@@ -1012,7 +1279,14 @@ def generate_chat_completion(
                     exc.error_code,
                     settings.LLM_COOLDOWN_SECONDS,
                 )
-            elif use_cooldown and exc.error_code == "rate_limit" and has_fallback:
+            elif use_cooldown and exc.error_code == "quota_exhausted" and next_configured is not None:
+                _record_cooldown(
+                    provider.name,
+                    provider.model_name,
+                    "quota_exhausted",
+                    max(settings.LLM_COOLDOWN_SECONDS, 60.0),
+                )
+            elif use_cooldown and exc.error_code == "rate_limit" and next_configured is not None:
                 ra = getattr(exc, "retry_after_seconds", None)
                 cooldown_s = min(max(float(ra), 5.0), 60.0) if isinstance(ra, (int, float)) else min(15.0, settings.LLM_COOLDOWN_SECONDS)
                 _record_cooldown(
@@ -1021,7 +1295,7 @@ def generate_chat_completion(
                     "rate_limit",
                     cooldown_s,
                 )
-            if next_provider is not None and exc.fallback_eligible and next_provider.is_configured():
+            if next_configured is not None and exc.fallback_eligible:
                 fallback_reason = f"{exc.error_code or 'error'}:{exc.status_code}"
                 logger.warning(
                     "llm_event=fallback_trigger request_id=%s module=%s from_provider=%s model=%s to_provider=%s status=%s reason=%s",
@@ -1029,12 +1303,12 @@ def generate_chat_completion(
                     _MODULE_CTX.get(),
                     provider.name,
                     provider.model_name,
-                    next_provider.name,
+                    next_configured.name,
                     exc.status_code,
                     exc.error_code or "unknown",
                 )
                 continue
-            if next_provider is not None and exc.fallback_eligible and not next_provider.is_configured():
+            if next_provider is not None and exc.fallback_eligible and next_configured is None:
                 logger.warning(
                     "llm_event=fallback_unconfigured request_id=%s module=%s from_provider=%s to_provider=%s status=%s reason=%s",
                     _REQUEST_ID_CTX.get(),

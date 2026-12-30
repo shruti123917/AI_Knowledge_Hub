@@ -7,7 +7,8 @@ from typing import Literal
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-_SUPPORTED_LLM_PROVIDERS = ("groq", "openrouter")
+_SUPPORTED_LLM_PROVIDERS = ("groq", "gemini", "openrouter", "ollama")
+_DISABLED_FALLBACK_VALUES = frozenset({"", "none", "disabled", "false", "off"})
 
 
 class Settings(BaseSettings):
@@ -42,7 +43,11 @@ class Settings(BaseSettings):
 
     # Centralized LLM Provider Routing & Reliability
     LLM_PROVIDER: str = "groq"
+    # Legacy single fallback provider (kept for backward compatibility)
     LLM_FALLBACK_PROVIDER: str = "openrouter"
+    # Ordered comma-separated fallback chain (overrides LLM_FALLBACK_PROVIDER when non-empty)
+    # Example: gemini,openrouter,ollama
+    LLM_FALLBACK_PROVIDERS: str = ""
     LLM_TIMEOUT: float = Field(default=60.0, ge=5.0, le=300.0)
     LLM_MAX_RETRIES: int = Field(default=2, ge=0, le=5)
     LLM_COOLDOWN_SECONDS: float = Field(default=60.0, ge=0.0, le=600.0)
@@ -55,6 +60,11 @@ class Settings(BaseSettings):
     GROQ_MODEL: str = ""
     GROQ_FALLBACK_MODEL: str = ""
 
+    # Google Gemini LLM (OpenAI-compatible Free-Tier Provider)
+    GEMINI_API_KEY: str = ""
+    GEMINI_BASE_URL: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    GEMINI_MODEL: str = "gemini-2.5-flash"
+
     # OpenRouter LLM (Fallback / Secondary Provider)
     OPENROUTER_API_KEY: str = ""
     OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
@@ -64,6 +74,23 @@ class Settings(BaseSettings):
     OPENROUTER_TIMEOUT_SECONDS: float = Field(default=45.0, ge=5.0, le=180.0)
     OPENROUTER_TEMPERATURE: float = Field(default=0.2, ge=0.0, le=1.5)
     OPENROUTER_MAX_TOKENS: int = Field(default=1024, ge=128, le=4096)
+
+    # Ollama Local LLM (Optional Offline Last-Resort Fallback)
+    OLLAMA_BASE_URL: str = "http://127.0.0.1:11434/v1"
+    OLLAMA_MODEL: str = ""
+    OLLAMA_TIMEOUT_SECONDS: float = Field(default=90.0, ge=5.0, le=300.0)
+    OLLAMA_CONNECT_TIMEOUT_SECONDS: float = Field(default=2.0, ge=0.5, le=30.0)
+    OLLAMA_NUM_CTX: int = Field(default=8192, ge=1024, le=131072)
+
+    # Per-User Daily Quotas (sized sensibly for ~10 users sharing free tiers; 0 = unlimited)
+    USER_QUOTA_ENABLED: bool = True
+    USER_DAILY_CHAT_LIMIT: int = Field(default=30, ge=0, le=10000)
+    USER_DAILY_SUMMARY_LIMIT: int = Field(default=10, ge=0, le=1000)
+    USER_DAILY_COMPARE_LIMIT: int = Field(default=5, ge=0, le=1000)
+    USER_DAILY_STUDY_LIMIT: int = Field(default=8, ge=0, le=1000)
+    USER_DAILY_RESEARCH_LIMIT: int = Field(default=5, ge=0, le=1000)
+    USER_DAILY_AGENT_LIMIT: int = Field(default=3, ge=0, le=1000)
+    USER_MAX_CONCURRENT_AGENT_RUNS: int = Field(default=1, ge=1, le=10)
 
     @field_validator("LLM_PROVIDER", mode="before")
     @classmethod
@@ -81,13 +108,37 @@ class Settings(BaseSettings):
     @classmethod
     def _validate_llm_fallback_provider(cls, value: object) -> str:
         normalized = str(value or "").strip().lower()
-        if normalized in ("", "none", "disabled", "false", "off"):
+        if normalized in _DISABLED_FALLBACK_VALUES:
             return ""
         if normalized not in _SUPPORTED_LLM_PROVIDERS:
             raise ValueError(
                 f"Unsupported LLM_FALLBACK_PROVIDER '{normalized}'. Supported values: {', '.join(_SUPPORTED_LLM_PROVIDERS)} or empty/none."
             )
         return normalized
+
+    @field_validator("LLM_FALLBACK_PROVIDERS", mode="before")
+    @classmethod
+    def _validate_llm_fallback_providers(cls, value: object) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        if raw.lower() in _DISABLED_FALLBACK_VALUES:
+            return "none"
+        items: list[str] = []
+        seen: set[str] = set()
+        for part in raw.split(","):
+            normalized = part.strip().lower()
+            if not normalized or normalized in _DISABLED_FALLBACK_VALUES:
+                continue
+            if normalized not in _SUPPORTED_LLM_PROVIDERS:
+                raise ValueError(
+                    f"Unsupported provider '{normalized}' in LLM_FALLBACK_PROVIDERS. "
+                    f"Supported values: {', '.join(_SUPPORTED_LLM_PROVIDERS)} or none."
+                )
+            if normalized not in seen:
+                seen.add(normalized)
+                items.append(normalized)
+        return ",".join(items) if items else "none"
 
     # Embeddings, Chunking & Retrieval (Phase 3-4)
     EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
@@ -155,17 +206,31 @@ class Settings(BaseSettings):
         return bool(self.GROQ_API_KEY.strip() and self.GROQ_MODEL.strip())
 
     @property
+    def is_gemini_configured(self) -> bool:
+        """Check whether Gemini API key and model are configured."""
+        return bool(self.GEMINI_API_KEY.strip() and self.GEMINI_MODEL.strip())
+
+    @property
     def is_openrouter_configured(self) -> bool:
         """Check whether OpenRouter API key is provided."""
         return bool(self.OPENROUTER_API_KEY.strip())
+
+    @property
+    def is_ollama_configured(self) -> bool:
+        """Check whether a local Ollama base URL and model are configured."""
+        return bool(self.OLLAMA_BASE_URL.strip() and self.OLLAMA_MODEL.strip())
 
     def is_provider_configured(self, provider: str) -> bool:
         """Check whether a named LLM provider has its required configuration."""
         normalized = (provider or "").strip().lower()
         if normalized == "groq":
             return self.is_groq_configured
+        if normalized == "gemini":
+            return self.is_gemini_configured
         if normalized == "openrouter":
             return self.is_openrouter_configured
+        if normalized == "ollama":
+            return self.is_ollama_configured
         return False
 
     def get_provider_model(self, provider: str) -> str:
@@ -173,8 +238,12 @@ class Settings(BaseSettings):
         normalized = (provider or "").strip().lower()
         if normalized == "groq":
             return self.GROQ_MODEL.strip()
+        if normalized == "gemini":
+            return self.GEMINI_MODEL.strip() or "gemini-2.5-flash"
         if normalized == "openrouter":
             return self.OPENROUTER_MODEL.strip() or "meta-llama/llama-3.1-8b-instruct"
+        if normalized == "ollama":
+            return self.OLLAMA_MODEL.strip()
         return ""
 
     @property
@@ -183,30 +252,60 @@ class Settings(BaseSettings):
         return self.LLM_PROVIDER
 
     @property
+    def active_llm_fallback_providers(self) -> list[str]:
+        """Return ordered deduplicated fallback providers excluding the primary provider."""
+        raw_list = (self.LLM_FALLBACK_PROVIDERS or "").strip().lower()
+        if raw_list == "none":
+            return []
+        if raw_list:
+            candidates = [p.strip().lower() for p in raw_list.split(",") if p.strip()]
+        elif self.LLM_FALLBACK_PROVIDER:
+            candidates = [self.LLM_FALLBACK_PROVIDER.strip().lower()]
+        else:
+            return []
+
+        result: list[str] = []
+        seen: set[str] = {self.LLM_PROVIDER}
+        for candidate in candidates:
+            if candidate not in seen and candidate in _SUPPORTED_LLM_PROVIDERS:
+                seen.add(candidate)
+                result.append(candidate)
+        return result
+
+    @property
     def active_llm_fallback_provider(self) -> str | None:
-        """Return the distinct configured fallback provider, if enabled."""
-        if not self.LLM_FALLBACK_PROVIDER or self.LLM_FALLBACK_PROVIDER == self.LLM_PROVIDER:
-            return None
-        return self.LLM_FALLBACK_PROVIDER
+        """Return the first configured fallback provider identifier, if enabled."""
+        fallbacks = self.active_llm_fallback_providers
+        return fallbacks[0] if fallbacks else None
+
+    @property
+    def active_llm_provider_chain(self) -> list[str]:
+        """Return the ordered list of primary + fallback provider identifiers."""
+        return [self.active_llm_provider, *self.active_llm_fallback_providers]
 
     @property
     def active_llm_model(self) -> str:
-        """Return the primary provider's configured model, falling back if unset."""
+        """Return the primary provider's configured model, falling back through configured fallbacks."""
         primary_model = self.get_provider_model(self.active_llm_provider)
+        if primary_model and self.is_provider_configured(self.active_llm_provider):
+            return primary_model
+        for fallback in self.active_llm_fallback_providers:
+            if self.is_provider_configured(fallback):
+                model = self.get_provider_model(fallback)
+                if model:
+                    return model
         if primary_model:
             return primary_model
-        fallback = self.active_llm_fallback_provider
-        if fallback:
-            return self.get_provider_model(fallback)
+        for fallback in self.active_llm_fallback_providers:
+            model = self.get_provider_model(fallback)
+            if model:
+                return model
         return ""
 
     @property
     def is_llm_configured(self) -> bool:
         """Check whether at least one active or fallback LLM provider is configured."""
-        if self.is_provider_configured(self.active_llm_provider):
-            return True
-        fallback = self.active_llm_fallback_provider
-        return bool(fallback and self.is_provider_configured(fallback))
+        return any(self.is_provider_configured(provider) for provider in self.active_llm_provider_chain)
 
     @property
     def effective_llm_timeout(self) -> float:
